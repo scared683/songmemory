@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace geode::prelude;
@@ -24,12 +25,11 @@ namespace {
 
     // ---- song cache ------------------------------------------------------
     struct Entry {
-        std::string path;
-        std::filesystem::file_time_type mtime{};
-        FMOD_MODE mode = 0;
+        std::string key;
         FMOD::Sound* sound = nullptr;
     };
-    constexpr size_t MAX_SONGS = 2; // level song + practice song
+    constexpr size_t MAX_SONGS = 2;            // level song + practice song
+    constexpr size_t MIN_BYTES = 300 * 1024;   // smaller files are quick anyway
 
     std::recursive_mutex g_lock;
     std::vector<Entry> g_cache;     // oldest first
@@ -61,19 +61,39 @@ namespace {
         }
     }
 
-    // Returns a decoded copy of the song, or nullptr to let the game do its own thing.
-    FMOD::Sound* decodedSong(FMOD::System* system, char const* name, FMOD_MODE mode) {
+    bool isOurs(FMOD::Sound* sound) {
+        std::lock_guard lock(g_lock);
+        return std::any_of(g_cache.begin(), g_cache.end(), [&](Entry const& e) { return e.sound == sound; });
+    }
+
+    constexpr FMOD_MODE IN_MEMORY = FMOD_OPENMEMORY | FMOD_OPENMEMORY_POINT;
+
+    // Identifies a song. Empty means "not a song we handle".
+    std::string songKey(char const* name, FMOD_MODE mode, FMOD_CREATESOUNDEXINFO* exinfo) {
+        if (mode & IN_MEMORY) {
+            if (!exinfo || exinfo->length < MIN_BYTES) return "";
+            uint64_t hash = 1469598103934665603ull;
+            for (unsigned int i = 0; i < exinfo->length; i += 97) {
+                hash = (hash ^ static_cast<unsigned char>(name[i])) * 1099511628211ull;
+            }
+            return fmt::format("memory:{}:{:x}", exinfo->length, hash);
+        }
         std::error_code ec;
         std::filesystem::path file(reinterpret_cast<char8_t const*>(name)); // FMOD paths are UTF-8
         auto size = std::filesystem::file_size(file, ec);
-        if (ec || size < 300 * 1024) return nullptr; // missing, or too small to matter
+        if (ec) { log::info("Skipped {}: {}", name, ec.message()); return ""; }
+        if (size < MIN_BYTES) return "";
         auto mtime = std::filesystem::last_write_time(file, ec);
-        if (ec) return nullptr;
+        return fmt::format("{}:{}:{}", name, size, mtime.time_since_epoch().count());
+    }
+
+    // Returns a decoded copy of the song, or nullptr to let the game do its own thing.
+    FMOD::Sound* decodedSong(FMOD::System* system, char const* name, FMOD_MODE mode, FMOD_CREATESOUNDEXINFO* exinfo) {
+        auto key = songKey(name, mode, exinfo);
+        if (key.empty()) return nullptr;
 
         std::lock_guard lock(g_lock);
-        auto it = std::find_if(g_cache.begin(), g_cache.end(), [&](Entry const& e) {
-            return e.path == name && e.mtime == mtime && e.mode == mode;
-        });
+        auto it = std::find_if(g_cache.begin(), g_cache.end(), [&](Entry const& e) { return e.key == key; });
         if (it != g_cache.end()) {
             std::rotate(it, it + 1, g_cache.end()); // mark as most recently used
             return g_cache.back().sound;
@@ -82,9 +102,13 @@ namespace {
         Bypass bypass;
         auto start = Clock::now();
 
-        // How big would it be once decoded? (length estimate is enough here)
+        // How big would it be once decoded? (an estimate is enough here)
         FMOD::Sound* info = nullptr;
-        if (system->createSound(name, FMOD_CREATESTREAM | FMOD_OPENONLY, nullptr, &info) != FMOD_OK) return nullptr;
+        auto result = system->createSound(name, (mode & IN_MEMORY) | FMOD_CREATESTREAM | FMOD_OPENONLY, exinfo, &info);
+        if (result != FMOD_OK || !info) {
+            log::warn("Could not inspect {} (FMOD error {})", key, static_cast<int>(result));
+            return nullptr;
+        }
         unsigned int lengthMs = 0;
         float frequency = 44100.f;
         int channels = 2;
@@ -94,31 +118,46 @@ namespace {
         info->release();
         double mb = lengthMs / 1000.0 * frequency * channels * 2 / (1024.0 * 1024.0);
         if (mb > static_cast<double>(Mod::get()->getSettingValue<int64_t>("max-mb"))) {
-            log::info("{} would need {:.0f} MB, leaving it as a stream", name, mb);
+            log::info("{} would need {:.0f} MB, leaving it as a stream", key, mb);
             return nullptr;
         }
 
-        FMOD_MODE sampleMode = (mode & ~(FMOD_CREATESTREAM | FMOD_CREATECOMPRESSEDSAMPLE | FMOD_NONBLOCKING | FMOD_OPENONLY))
+        FMOD_MODE sampleMode = (mode & ~(FMOD_CREATESTREAM | FMOD_CREATECOMPRESSEDSAMPLE | FMOD_NONBLOCKING | FMOD_OPENONLY | FMOD_OPENMEMORY_POINT))
             | FMOD_CREATESAMPLE;
+        if (mode & IN_MEMORY) sampleMode |= FMOD_OPENMEMORY;
         FMOD::Sound* sound = nullptr;
-        auto result = system->createSound(name, sampleMode, nullptr, &sound);
+        result = system->createSound(name, sampleMode, exinfo, &sound);
         if (result != FMOD_OK || !sound) {
-            log::warn("Could not decode {} (FMOD error {})", name, static_cast<int>(result));
+            log::warn("Could not decode {} (FMOD error {})", key, static_cast<int>(result));
             return nullptr;
         }
         while (g_cache.size() >= MAX_SONGS) {
             g_cache.front().sound->release();
             g_cache.erase(g_cache.begin());
         }
-        g_cache.push_back({ name, mtime, mode, sound });
-        log::info("Decoded {} once: about {:.0f} MB in {:.0f} ms", name, mb, msSince(start));
+        g_cache.push_back({ key, sound });
+        log::info("Decoded {} once: about {:.0f} MB in {:.0f} ms", key, mb, msSince(start));
         return sound;
     }
 
-    bool wantsSwap(char const* name, FMOD_MODE mode, FMOD_CREATESOUNDEXINFO* exinfo) {
-        constexpr FMOD_MODE notAFile = FMOD_OPENUSER | FMOD_OPENMEMORY | FMOD_OPENMEMORY_POINT | FMOD_OPENRAW | FMOD_OPENONLY;
-        return !t_bypass && g_songScope > 0 && name && !exinfo && !(mode & notAFile)
-            && Mod::get()->getSettingValue<bool>("enabled");
+    // Plain files and whole in-memory songs only; anything fancier is left alone.
+    bool isPlainSong(char const* name, FMOD_MODE mode, FMOD_CREATESOUNDEXINFO* exinfo) {
+        if (!name || (mode & (FMOD_OPENUSER | FMOD_OPENRAW | FMOD_OPENONLY))) return false;
+        if (!exinfo) return !(mode & IN_MEMORY);
+        return !exinfo->fileoffset && !exinfo->numsubsounds && !exinfo->inclusionlist
+            && !exinfo->pcmreadcallback && !exinfo->pcmsetposcallback && !exinfo->nonblockcallback
+            && !exinfo->fileuseropen && !exinfo->fileuserread && !exinfo->fileuserasyncread;
+    }
+
+    FMOD::Sound* trySwap(FMOD::System* system, char const* name, FMOD_MODE mode, FMOD_CREATESOUNDEXINFO* exinfo, char const* via) {
+        if (t_bypass) return nullptr;
+        bool plain = isPlainSong(name, mode, exinfo);
+        bool enabled = Mod::get()->getSettingValue<bool>("enabled");
+        FMOD::Sound* sound = (plain && enabled && g_songScope > 0) ? decodedSong(system, name, mode, exinfo) : nullptr;
+        log::info("{}: {} mode {:#x}, exinfo {}, plain {}, level {} -> {}", via,
+            (mode & (IN_MEMORY | FMOD_OPENUSER)) || !name ? "(memory)" : name, static_cast<unsigned>(mode),
+            exinfo != nullptr, plain, g_songScope > 0, sound ? "decoded copy" : "stream");
+        return sound;
     }
 
     // ---- timing ----------------------------------------------------------
@@ -136,19 +175,29 @@ namespace {
         ~Adds() { total += msSince(t); }
     };
 
+    struct LastLoad {
+        bool valid = false;
+        std::string path;
+        float speed = 1, unknown = 0, volume = 1;
+        bool loop = false;
+        int musicID = 0, channelID = 0;
+        bool dontReset = false;
+    } g_lastLoad;
+    bool g_seekLogged = false;
+
     // ---- FMOD hooks ------------------------------------------------------
     // Inside a detour, calling the hooked function runs the original.
     FMOD_RESULT createStreamHook(FMOD::System* self, char const* name, FMOD_MODE mode, FMOD_CREATESOUNDEXINFO* exinfo, FMOD::Sound** out) {
         Adds timer(g_time.open);
-        if (out && wantsSwap(name, mode, exinfo)) {
-            if (auto sound = decodedSong(self, name, mode)) { *out = sound; return FMOD_OK; }
+        if (out) {
+            if (auto sound = trySwap(self, name, mode, exinfo, "createStream")) { *out = sound; return FMOD_OK; }
         }
         Bypass bypass;
         return self->createStream(name, mode, exinfo, out);
     }
     FMOD_RESULT createSoundHook(FMOD::System* self, char const* name, FMOD_MODE mode, FMOD_CREATESOUNDEXINFO* exinfo, FMOD::Sound** out) {
-        if (out && (mode & FMOD_CREATESTREAM) && wantsSwap(name, mode, exinfo)) {
-            if (auto sound = decodedSong(self, name, mode)) { *out = sound; return FMOD_OK; }
+        if (out && (mode & FMOD_CREATESTREAM)) {
+            if (auto sound = trySwap(self, name, mode, exinfo, "createSound")) { *out = sound; return FMOD_OK; }
         }
         Bypass bypass;
         return self->createSound(name, mode, exinfo, out);
@@ -183,23 +232,56 @@ $on_mod(Loaded) {
 }
 
 class $modify(SmoothFMOD, FMODAudioEngine) {
+    void loadMusic(std::string path, float speed, float unknown, float volume, bool shouldLoop, int musicID, int channelID, bool dontReset) {
+        g_lastLoad = { true, path, speed, unknown, volume, shouldLoop, musicID, channelID, dontReset };
+        FMODAudioEngine::loadMusic(path, speed, unknown, volume, shouldLoop, musicID, channelID, dontReset);
+    }
     void setMusicTimeMS(unsigned int time, bool dontWait, int musicID) {
-        Adds timer(g_time.seek);
-        FMODAudioEngine::setMusicTimeMS(time, dontWait, musicID);
+        double before = g_time.seek;
+        {
+            Adds timer(g_time.seek);
+            FMODAudioEngine::setMusicTimeMS(time, dontWait, musicID);
+        }
+        if (g_songScope > 0 && !g_seekLogged) {
+            g_seekLogged = true;
+            auto it = m_fmodMusic.find(musicID);
+            bool found = it != m_fmodMusic.end();
+            log::info("First seek: to {} ms, dontWait {}, music {}, {} songs loaded, file {}, decoded copy {}, took {:.1f} ms",
+                time, dontWait, musicID, m_fmodMusic.size(), found ? it->second.m_filePath : "(none)",
+                found && isOurs(it->second.m_sound), g_time.seek - before);
+        }
     }
 };
 
 class $modify(SmoothPlayLayer, PlayLayer) {
-    struct Fields { int resets = 0; };
+    struct Fields { int resets = 0; bool checkedSong = false; };
+
+    // If the song was opened before the level started, it is still a stream.
+    // Repeat the game's own load call once so it goes through the swap.
+    void takeOverSong() {
+        if (m_fields->checkedSong || !Mod::get()->getSettingValue<bool>("enabled")) return;
+        auto engine = FMODAudioEngine::sharedEngine();
+        if (!g_lastLoad.valid) return;
+        auto it = engine->m_fmodMusic.find(g_lastLoad.musicID);
+        if (it == engine->m_fmodMusic.end() || !it->second.m_sound) return;
+        m_fields->checkedSong = true;
+        if (isOurs(it->second.m_sound)) return;
+        auto load = g_lastLoad;
+        log::info("Song {} was already open as a stream, reloading it", load.path);
+        engine->stopAllMusic(true);
+        engine->loadMusic(load.path, load.speed, load.unknown, load.volume, load.loop, load.musicID, load.channelID, load.dontReset);
+    }
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         SongScope scope;
         g_time = {};
+        g_seekLogged = false;
         return PlayLayer::init(level, dontCreateObjects);
     }
     void prepareMusic(bool dontWait) {
         SongScope scope;
         Adds timer(g_time.prepare);
+        takeOverSong();
         PlayLayer::prepareMusic(dontWait);
     }
     void startMusic() {
@@ -228,6 +310,7 @@ class $modify(SmoothPlayLayer, PlayLayer) {
         if (msSince(g_time.begin) < 500) return;
 
         g_time.active = false;
+        if (g_time.slowest > 5000) return; // paused or tabbed out, not a freeze
         g_time.restarts++;
         g_time.samples++;
         g_time.sumSlowest += g_time.slowest;

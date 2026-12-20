@@ -3,7 +3,7 @@
 	"gd": { "win": "2.2091" },
 	"id": "local.smooth-restart",
 	"name": "Smooth Restart",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"developer": "local",
 	"description": "Keeps the level's song decoded in memory so restarts don't freeze.",
 	"settings": {
