@@ -1,0 +1,31 @@
+{
+	"geode": "6.1.0",
+	"gd": { "win": "2.2091" },
+	"id": "local.smooth-restart",
+	"name": "Smooth Restart",
+	"version": "0.1.0",
+	"developer": "local",
+	"description": "Keeps the level's song decoded in memory so restarts don't freeze.",
+	"settings": {
+		"enabled": {
+			"type": "bool",
+			"name": "Keep song in memory",
+			"description": "Decodes the song once when the level loads and reuses it for every attempt. Re-enter the level after changing this.",
+			"default": true
+		},
+		"max-mb": {
+			"type": "int",
+			"name": "Memory limit (MB)",
+			"description": "Songs that would need more memory than this are played the normal way.",
+			"default": 400,
+			"min": 50,
+			"max": 2000
+		},
+		"show-timing": {
+			"type": "bool",
+			"name": "Show restart timing",
+			"description": "Every 5 restarts, shows how long the restart took. Details are also written to the Geode log.",
+			"default": true
+		}
+	}
+}
